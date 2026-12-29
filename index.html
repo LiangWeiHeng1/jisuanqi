@@ -378,6 +378,84 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
     });
   }
 
+/* ⑦ 试音：完全绕开直播源，直接验这条 WebAudio 通路 iPhone 能不能出声。
+        第一声 660Hz 走 WebAudio（等于直播的音频通路），
+        第二声 880Hz 走真实 <audio> 媒体通路。
+        两声都响 = 音频栈全通；只响第二声 = WebAudio 被静音拨片/会话类别掐着。 */
+  function toneWavUrl(freq, ms, sr){
+    sr = sr || 22050;
+    var n = Math.floor(sr * (ms || 600) / 1000);
+    var ab = new ArrayBuffer(44 + n * 2), dv = new DataView(ab), u8 = new Uint8Array(ab);
+    function str(o, s){ for (var i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); }
+    str(0,'RIFF'); dv.setUint32(4, 36 + n * 2, true); str(8,'WAVE');
+    str(12,'fmt '); dv.setUint32(16,16,true); dv.setUint16(20,1,true); dv.setUint16(22,1,true);
+    dv.setUint32(24,sr,true); dv.setUint32(28,sr * 2,true); dv.setUint16(32,2,true); dv.setUint16(34,16,true);
+    str(36,'data'); dv.setUint32(40,n * 2,true);
+    for (var i = 0; i < n; i++){
+      var env = Math.min(1, i / (sr * 0.01)) * Math.min(1, (n - i) / (sr * 0.05));
+      dv.setInt16(44 + i * 2, Math.round(Math.sin(2 * Math.PI * freq * i / sr) * env * 12000), true);
+    }
+    return URL.createObjectURL(new Blob([u8], {type:'audio/wav'}));
+  }
+  function beepWebAudio(freq, ms, vol){
+    var c = window.__np_ctx;
+    if (!c){
+      try{ c = new (window.AudioContext || window.webkitAudioContext)({sampleRate:48000}); window.__np_ctx = c; }
+      catch(e){ return false; }
+    }
+    try{ if (c.state !== 'running') c.resume(); }catch(e){}
+    try{
+      var t0 = c.currentTime + 0.05, d = (ms || 600) / 1000;
+      var osc = c.createOscillator(), g = c.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = freq || 660;
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.exponentialRampToValueAtTime(vol || 0.35, t0 + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + d);
+      osc.connect(g); g.connect(c.destination);
+      osc.start(t0); osc.stop(t0 + d + 0.05);
+      NP_DIAG('beep WebAudio ' + freq + 'Hz');
+      return true;
+    }catch(e){ return false; }
+  }
+  function beepMedia(freq, ms){
+    try{
+      var el = document.createElement('audio');
+      el.setAttribute('playsinline', ''); el.setAttribute('webkit-playsinline', '');
+      el.volume = 0.8;
+      el.src = toneWavUrl(freq || 880, ms || 600);
+      var p = el.play();
+      if (p && p.catch) p.catch(function(){ NP_DIAG('媒体通路 play 被拦'); });
+      setTimeout(function(){ try{ el.pause(); el.src = ''; }catch(e){} }, (ms || 600) + 300);
+      NP_DIAG('beep 媒体通路 ' + freq + 'Hz');
+      return true;
+    }catch(e){ return false; }
+  }
+  function runBeepTest(){
+    var ok = beepWebAudio(660, 600, 0.35);
+    toast(ok ? '第 1 声：WebAudio 通路 660Hz' : 'WebAudio 上下文未就绪');
+    setTimeout(function(){ beepMedia(880, 600); }, 950);
+  }
+  function buildBeepBtn(){
+    var box = $('ml_dock'); if (!box || $('ml_beep')) return;
+    var b = document.createElement('button');
+    b.type = 'button'; b.id = 'ml_beep'; b.className = 'ml-snd';
+    b.textContent = '🔔 试音';
+    b.title = '先 660Hz（WebAudio 通路），再 880Hz（媒体通路）';
+    b.onclick = function(){ runBeepTest(); };
+    box.appendChild(b);
+    /* 地址栏加 ?tone=1：第一次手势后自动响一遍 */
+    if (/[?&]tone=1/.test(location.search)){
+      var once = function(){
+        document.removeEventListener('touchstart', once, true);
+        document.removeEventListener('click', once, true);
+        setTimeout(function(){ var x = $('ml_beep'); if (x) x.click(); }, 400);
+      };
+      document.addEventListener('touchstart', once, true);
+      document.addEventListener('click', once, true);
+    }
+  }
+
   /* ⑥ 诊断面板：网址后面加 ?diag=1 才出现，手机上看一眼就知道卡在哪一环 */
   function initDiag(){
     if (!/[?&]diag=1/.test(location.search)) return;
@@ -668,6 +746,7 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
       bind();
       buildSoundBtn();
       initDiag();
+      buildBeepBtn();
       /* wasm 里 AudioContext 只在 start 之后才建，创建它时早就不在手势进程内，
          浏览器会把状态钉死在 suspended —— 不补这一步就是"有画面没声音"。
          任何一次点击/触摸/按键都补一次解挂。 */
@@ -703,12 +782,325 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
       try{ if (player) { player.stop(); player.clearView(); } }catch(e){}
       player = null;
     },
+    beep: runBeepTest, toneUrl: toneWavUrl,
     isReady: function(){ return ready; }
   };
 
 })();
 </script>
 <!-- MACAU-LIVE:END -->
+
+<!-- HK-LIVE:BEGIN (香港开奖直播 · 纯静态线路，无接口) -->
+<style>
+#hk_live{display:block;margin-top:14px}
+#hk_live h1.ml-h1{color:#e9ecf3 !important;font-size:15px;font-weight:700;text-align:center;margin:0 0 6px}
+#hk_live h1.ml-h1 span{color:#e9ecf3 !important;font-weight:700}
+#hk_live .hk-tip{font-size:11.5px;color:#8892a8;margin:0 0 10px;letter-spacing:.5px;text-align:center}
+
+#hk_live #hk_stage{display:none;position:relative;width:100%;aspect-ratio:16/9;background:#000;border-radius:12px;overflow:hidden}
+#hk_live.hk-open #hk_stage{display:block}
+#hk_live #hk_v{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;opacity:0;transition:opacity .25s}
+#hk_live #hk_v.on{opacity:1}
+
+#hk_live #hk_ov{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;
+  gap:5px;pointer-events:none;text-align:center;padding:10px;
+  background:radial-gradient(circle at 50% 50%,rgba(4,9,17,.94),rgba(4,9,17,.6) 60%,rgba(4,9,17,0))}
+#hk_live #hk_ov.hide{display:none}
+#hk_live #hk_ov .hk-t{font-size:11.5px;letter-spacing:4px;color:#9fb3c8}
+#hk_live #hk_ov .hk-d{font-size:14px;font-weight:700;color:#eaf4ff;letter-spacing:.5px}
+#hk_live #hk_ov .hk-k{font-family:Consolas,monospace;font-size:26px;font-weight:700;color:#ffffff;
+  line-height:1.05;text-shadow:0 0 22px rgba(96,206,255,.55)}
+#hk_live #hk_ov .hk-cd{font-family:Consolas,monospace;font-size:18px;font-weight:700;color:#7fe3ff;
+  letter-spacing:2px;font-variant-numeric:tabular-nums;text-shadow:0 0 16px rgba(56,189,248,.5)}
+#hk_live #hk_ov .hk-s{font-size:11.5px;color:#8fa9c4;letter-spacing:.5px}
+
+#hk_live .ml-dock{margin:10px 0 0}
+#hk_live .ml-dock button.hk-extra{display:none}
+#hk_live.hk-open .ml-dock button.hk-extra{display:block}
+/* 三个按钮统一配色，跟「重试」一致 */
+#hk_live .ml-dock button,
+#hk_live .ml-dock button.hk-on{
+  background:var(--ml-panel2,#1b2029);
+  color:#c8d2e3;
+  border:1px solid var(--ml-line,#262c38);
+  border-radius:10px;
+}
+</style>
+<div class="ml-live" id="hk_live">
+  <div class="ml-wrap">
+    <h1 class="ml-h1">香港六合彩 · <span>開獎直播</span></h1>
+    <div class="hk-tip" id="hk_tip">开播前 1 分钟自动展开，也可以点下面按钮手动打开</div>
+    <div id="hk_stage">
+      <video id="hk_v" playsinline></video>
+      <div id="hk_ov">
+        <div class="hk-t">距离开播</div>
+        <div class="hk-d" id="hk_ovd">—</div>
+        <div class="hk-k" id="hk_ovk">—</div>
+        <div class="hk-cd" id="hk_ovc">—</div>
+        <div class="hk-s" id="hk_ovs">开播后画面自动出现</div>
+      </div>
+    </div>
+    <div class="ml-dock" id="hk_dock">
+      <button type="button" id="hk_toggle">📺 打开直播</button>
+      <button type="button" id="hk_retry" class="hk-extra">⟳ 重试</button>
+      <button type="button" id="hk_sound" class="hk-extra">🔊 声音</button>
+    </div>
+  </div>
+</div>
+<script>
+/* ================= 香港开奖直播 · 纯静态线路 ================= */
+(function(){
+'use strict';
+
+/* 线路写死，不走任何接口 */
+var LINES=[
+  'https://260327bl.ubxmg.com/live/66111hk.flv?txSecret=b5483bf627d8836b160ce6c166a4ce1b&txTime=6BADFE45'
+];
+
+/* 开播时段：每天 21:32 起，21:47 收（提前 1 分钟展开） */
+var START_H=21, START_M=32, END_H=21, END_M=47, EARLY_MS=60*1000;
+
+var wrap=document.getElementById('hk_live');
+var v=document.getElementById('hk_v');
+var ov=document.getElementById('hk_ov');
+var ovt=ov.querySelector('.hk-t');
+var ovd=document.getElementById('hk_ovd'), ovk=document.getElementById('hk_ovk'),
+    ovc=document.getElementById('hk_ovc'), ovs=document.getElementById('hk_ovs');
+var btnToggle=document.getElementById('hk_toggle'),
+    btnSound=document.getElementById('hk_sound'),
+    btnRetry=document.getElementById('hk_retry');
+var tip=document.getElementById('hk_tip');
+
+var opened=false, manual=null, playing=false;
+var player=null, hls=null, loopT=null, busy=false, SOUND=true, audioTries=0;
+
+function p2(n){ return (n<10?'0':'')+n; }
+function showOv(t,d,k,c,s){
+  ov.classList.remove('hide');
+  if(t!=null) ovt.textContent=t;
+  if(d!=null) ovd.textContent=d;
+  if(k!=null) ovk.textContent=k;
+  if(c!=null) ovc.textContent=c;
+  if(s!=null) ovs.textContent=s;
+}
+function hideOv(){ ov.classList.add('hide'); }
+
+/* ---- 引擎（mpegts.js / hls.js） ---- */
+function loadScript(src){
+  return new Promise(function(res,rej){
+    var s=document.createElement('script'); s.src=src; s.async=true;
+    s.onload=function(){res();}; s.onerror=function(){rej(new Error(src));};
+    document.head.appendChild(s);
+  });
+}
+var bus=null;
+function ensure(lib){
+  if(lib==='mpegts'&&window.mpegts) return Promise.resolve(true);
+  if(lib==='hls'&&window.Hls) return Promise.resolve(true);
+  if(bus) return bus;
+  var urls=lib==='mpegts'
+    ?['https://cdn.jsdelivr.net/npm/mpegts.js@1.8.0/dist/mpegts.js',
+      'https://unpkg.com/mpegts.js@1.8.0/dist/mpegts.js',
+      'https://cdn.staticfile.org/mpegts.js/1.8.0/mpegts.js']
+    :['https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js',
+      'https://unpkg.com/hls.js@1.5.17/dist/hls.min.js',
+      'https://cdn.staticfile.org/hls.js/1.5.17/hls.min.js'];
+  var i=0;
+  function next(){
+    if(i>=urls.length) return Promise.resolve(false);
+    return loadScript(urls[i++]).then(function(){
+      return (lib==='mpegts'?!!window.mpegts:!!window.Hls)?true:next();
+    }).catch(function(){ return next(); });
+  }
+  bus=next().then(function(ok){ bus=null; return ok; });
+  return bus;
+}
+
+function paintSound(){
+  btnSound.textContent = v.muted ? '🔇 声音' : '🔊 声音';
+}
+function unlockAudio(){
+  if(!SOUND || !v.muted) return;
+  if(audioTries>16) return;
+  audioTries++;
+  v.muted=false; v.volume=1;
+  var p=v.play();
+  if(p&&p.catch) p.catch(function(){
+    v.muted=true; paintSound();
+    setTimeout(unlockAudio, 700+audioTries*350);
+  });
+  paintSound();
+}
+
+function stopPlay(){
+  if(player){ try{player.pause();player.unload();player.detachMediaElement();player.destroy();}catch(e){} player=null; }
+  if(hls){ try{hls.destroy();}catch(e){} hls=null; }
+  v.removeAttribute('src'); v.classList.remove('on'); try{v.load();}catch(e){}
+  playing=false;
+}
+
+function play(url){
+  if(!url) return;
+  stopPlay();
+  playing=true;
+  v.classList.add('on'); hideOv();
+
+  if(/m3u8/i.test(url)){
+    ensure('hls').then(function(){
+      if(v.canPlayType('application/vnd.apple.mpegurl')&&!window.Hls){
+        v.src=url; v.muted=!SOUND; v.volume=1;
+        var p=v.play(); if(p&&p.catch) p.catch(function(){});
+        return;
+      }
+      hls=new Hls({lowLatencyMode:true,liveSyncDurationCount:2,maxBufferLength:8});
+      hls.loadSource(url); hls.attachMedia(v);
+      hls.on(Hls.Events.MANIFEST_PARSED,function(){ v.muted=!SOUND; v.volume=1; v.play().catch(function(){}); });
+      hls.on(Hls.Events.ERROR,function(_,d){ if(d.fatal) playFailed(); });
+    });
+    return;
+  }
+
+  ensure('mpegts').then(function(ok){
+    if(!ok){ showOv(null,null,null,null,'播放器加载失败，点 ⟳ 重试'); return; }
+    try{
+      player=mpegts.createPlayer(
+        {type:'flv',isLive:true,url:url,cors:true,withCredentials:false,hasAudio:true,hasVideo:true},
+        {enableWorker:true,enableStashBuffer:false,stashInitialSize:128,lazyLoad:false,
+         liveBufferLatencyChasing:true,liveBufferLatencyMaxLatency:1.8,liveBufferLatencyMinRemain:0.4,
+         autoCleanupSourceBuffer:true,fixAudioTimestampGap:true});
+      player.attachMediaElement(v); player.load();
+      v.muted=!SOUND; v.volume=1;
+      var p=player.play();
+      if(p&&p.catch) p.catch(function(){ v.muted=true; paintSound(); player.play().catch(function(){}); unlockAudio(); });
+      paintSound();
+      player.on(mpegts.Events.MEDIA_INFO,function(){ hideOv(); v.classList.add('on'); });
+      player.on(mpegts.Events.ERROR,function(){ playFailed(); });
+      player.on(mpegts.Events.LOADING_COMPLETE,function(){ playFailed(); });
+    }catch(e){ playFailed(); }
+  });
+}
+
+function playFailed(){
+  playing=false;
+  if(player){ try{player.destroy();}catch(e){} player=null; }
+  v.classList.remove('on');
+  if(opened){ showOv(null,null,null,null,'线路暂时不通，1.5 秒后自动再试'); startLoop(); }
+}
+
+/* ---- 常驻拉流：只有打开时才跑，直接起播，失败 2.5 秒后再来 ---- */
+var lastTry=0, li=0;
+function startLoop(){
+  if(!opened) return;
+  if(loopT) return;
+  loopT=setInterval(function(){
+    if(!opened || playing) return;
+    if(Date.now()-lastTry < 2500) return;
+    lastTry=Date.now();
+    var u=LINES[li++ % LINES.length];
+    if(u) play(u);
+  },600);
+}
+
+/* ---- 显隐 ---- */
+function setOpen(on){
+  opened=on;
+  wrap.classList.toggle('hk-open', on);
+  btnToggle.textContent = on ? '📺 关闭直播' : '📺 打开直播';
+  tip.textContent = on ? '正在播放香港开奖直播' : '开播前 1 分钟自动展开，也可以点下面按钮手动打开';
+  if(!on){ stopPlay(); clearInterval(loopT); loopT=null; }
+  else { startLoop(); }
+}
+
+/* ---- 时间：今天 / 明天的 21:32–21:47 ---- */
+function slotOf(dayOffset){
+  var d=new Date();
+  d.setDate(d.getDate()+dayOffset);
+  d.setHours(START_H,START_M,0,0);
+  var s=d.getTime();
+  d.setHours(END_H,END_M,0,0);
+  return {start:s, end:d.getTime()};
+}
+function nextSlot(){
+  var now=Date.now();
+  var a=slotOf(0);
+  if(now <= a.end) return a;
+  return slotOf(1);
+}
+function fmtDate(ms){
+  var t=new Date(ms);
+  var wk='日一二三四五六'.charAt(t.getDay());
+  return t.getFullYear()+' 年 '+(t.getMonth()+1)+' 月 '+t.getDate()+' 日 · 周'+wk;
+}
+function fmtClock(ms){
+  var t=new Date(ms);
+  return p2(t.getHours())+':'+p2(t.getMinutes());
+}
+function fmtLeft(ms){
+  var s=Math.max(0,Math.round(ms/1000));
+  var h=Math.floor(s/3600), m=Math.floor(s%3600/60), se=s%60;
+  return p2(h)+' : '+p2(m)+' : '+p2(se);
+}
+
+function tick(){
+  var now=Date.now();
+  var slot=nextSlot();
+  var inWin = now >= slot.start-EARLY_MS && now <= slot.end;
+  var should = (manual===null) ? inWin : manual;
+  if(should!==opened) setOpen(should);
+  if(!opened) return;
+
+  if(now < slot.start-EARLY_MS){
+    showOv('距离开播', fmtDate(slot.start), fmtClock(slot.start), fmtLeft(slot.start-now), '到点自动出画面');
+    if(playing) stopPlay();
+    return;
+  }
+  if(now < slot.start){
+    showOv('即将开始', fmtDate(slot.start), fmtClock(slot.start), fmtLeft(slot.start-now), '马上开始');
+    return;
+  }
+  if(now > slot.end){
+    showOv('本场已结束', fmtDate(slot.start), fmtClock(slot.start), '00 : 00 : 00', '点「打开直播」可再试一次');
+    if(playing) stopPlay();
+    return;
+  }
+  if(playing) hideOv();
+  else showOv('正在连香港', fmtDate(slot.start), fmtClock(slot.start), fmtLeft(slot.start-now > 0 ? slot.start-now : 0), '线路探测中，1.5 秒一轮');
+}
+
+/* ---- 按钮 ---- */
+btnToggle.addEventListener('click', function(){ manual=!opened; tick(); });
+btnSound.addEventListener('click', function(){
+  SOUND=!SOUND; v.muted=!SOUND; audioTries=0; paintSound();
+  var p=v.play(); if(p&&p.catch) p.catch(function(){});
+  if(SOUND) v.volume=1;
+});
+btnRetry.addEventListener('click', function(){
+  clearInterval(loopT); loopT=null;
+  stopPlay(); manual=true; setOpen(true); startLoop();
+});
+
+['pointerdown','keydown','touchstart','click'].forEach(function(ev){
+  document.addEventListener(ev,function(){
+    audioTries=0;
+    if(opened){ SOUND=true; v.muted=false; v.volume=1; paintSound(); var p=v.play(); if(p&&p.catch) p.catch(function(){}); }
+  },{passive:true});
+});
+
+/* ---- 启动 ---- */
+paintSound();
+tick();
+setInterval(tick, 1000);
+
+window.HK_LIVE={
+  open:function(){ manual=true; tick(); },
+  close:function(){ manual=false; tick(); },
+  auto:function(){ manual=null; tick(); },
+  lines:LINES
+};
+})();
+</script>
+<!-- HK-LIVE:END -->
+
 
 
     <script>
@@ -721,7 +1113,7 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
 
     <div class="water-rate-row">
         <label for="waterRate">💧 水：</label>
-        <input type="number" id="waterRate" value="3" min="0" max="100" step="0.1">
+        <input type="number" id="waterRate" value="" placeholder="" min="0" max="100" step="0.1">
         <span class="rate-unit">%</span>
 
     </div>
