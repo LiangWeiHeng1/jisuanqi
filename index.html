@@ -251,20 +251,158 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
   var audioSeen = false;
   function markAudio(){
     audioSeen = true;
+    window.__ai = (window.__ai || 0) + 1;
     if (!soundOn) return;   /* 用户手动静音时别把按钮文字改回"有声" */
     var b = $('ml_snd'); if (!b) return;
     b.textContent = '🔊 有声'; b.classList.remove('ml-off');
   }
-  /* Safari/iOS 单靠 resume() 还出不了声，必须把音量从 0 提到 1 */
-  function resumeAudio(){
-    if (!player) return;
-    try{ player.audioResume(); }catch(e){}
+/* ==========================================================================
+     iOS / Safari 音频修复层
+     --------------------------------------------------------------------------
+     问题根因（按可能性排序，全部只影响 iPhone/iPad，不影响安卓）：
+     ① 引擎默认用 createScriptProcessor（已废弃），它的回调跑在主线程上。
+        本页 wasm 是软件解 H.264 + AAC，主线程被解码和 canvas 渲染吃满，
+        音频回调被饿死 → 有画面、零声音。安卓 Chrome 调度宽松，碰巧还能响。
+        → 改用 AudioWorklet（跑在音频线程），NodePlayer.workletAudioEngine(true)
+     ② iPhone 侧面静音拨片会掐掉 WebAudio（Safari 走 ambient 音频类别），
+        安卓手机根本没有这个硬件开关。
+        → 先用真实 <audio> 播 25ms 静音，把页面音频会话切到 playback 类别
+     ③ Safari 里 AudioContext.resume() 只有落在用户手势进程内才生效；而且
+        来电/锁屏/切后台/AirPods 切换会把它打成 'interrupted'，resume 一次
+        不够。
+        → 多踢几次 + visibilitychange/pageshow/focus 补刀，并把 gain 写回去
+     ========================================================================== */
+
+  /* ① 音频引擎选择：默认 worklet；地址栏加 ?ae=active 或 ?ae=script 可切换对比 */
+  function applyAudioEngine(){
+    var m = (location.search.match(/[?&]ae=([a-z]+)/) || [])[1] || 'worklet';
+    if (m === 'worklet'){
+      try{ NodePlayer.workletAudioEngine(true); }catch(e){ window.workletAudioEngine = undefined; }
+      if (!window.workletAudioEngine){ try{ NodePlayer.activeAudioEngine(true); }catch(e){} }   /* 老系统没有 AudioWorklet 就退到 setInterval 引擎 */
+    } else if (m === 'active'){
+      try{ NodePlayer.activeAudioEngine(true); }catch(e){}
+    }
+    /* m === 'script'：保持引擎默认，留作复现"没声音"的对照 */
+    try{ NodePlayer.debug(true); }catch(e){}
+    NP_DIAG('engine → ' + (window.workletAudioEngine ? 'worklet' : window.activeAudioEngine ? 'active' : 'script'));
+  }
+
+  /* ② iOS 音频会话解锁：运行时现搓一段 25ms 静音 wav（8kHz/8bit，字节全 0x80 = 绝对静音），
+        用真实 <audio> 播一下，把页面音频会话从 ambient 切到 playback 类别。
+        安卓没有静音拨片这回事，这段直接跳过。 */
+  function silentWavUrl(){
+    var n = 200, sr = 8000, ab = new ArrayBuffer(44 + n), dv = new DataView(ab), u8 = new Uint8Array(ab);
+    function str(o, s){ for (var i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); }
+    str(0,'RIFF'); dv.setUint32(4, 36 + n, true); str(8,'WAVE');
+    str(12,'fmt '); dv.setUint32(16,16,true); dv.setUint16(20,1,true); dv.setUint16(22,1,true);
+    dv.setUint32(24,sr,true); dv.setUint32(28,sr,true); dv.setUint16(32,1,true); dv.setUint16(34,8,true);
+    str(36,'data'); dv.setUint32(40,n,true);
+    for (var i = 44; i < 44 + n; i++) u8[i] = 128;
+    return URL.createObjectURL(new Blob([u8], {type:'audio/wav'}));
+  }
+  var iosUnlocked = false;
+  function unlockIosAudio(){
+    if (!/iPhone|iPad|iPod/i.test(navigator.userAgent)) return;   /* 安卓/桌面不需要 */
+    if (iosUnlocked) return;
+    iosUnlocked = true;
     try{
-      if (player.volume === 0 && player.volumeTouched !== true){
-        player.setVolume(1);
-        player.volumeTouched = true;
-      }
-    }catch(e){}
+      var el = document.createElement('audio');
+      el.id = '__np_unlock';
+      el.setAttribute('playsinline', '');
+      el.setAttribute('webkit-playsinline', '');
+      el.preload = 'auto';
+      el.loop = true;
+      el.volume = 1;              /* 内容本身是静音，音量无关，但要 >0 才建立会话 */
+      el.src = silentWavUrl();
+      document.body.appendChild(el);
+      var p = el.play();
+      if (p && p.catch) p.catch(function(){ iosUnlocked = false; });   /* 被拦就允许下次手势再试 */
+    }catch(e){ iosUnlocked = false; }
+  }
+
+  /* ③ 把引擎内部那个 AudioContext / gainNode 抓住，否则永远看不到它的真实状态 */
+  function patchAudioContext(){
+    var OC = window.AudioContext || window.webkitAudioContext;
+    if (!OC || window.__np_ctx_patched) return;
+    window.__np_ctx_patched = true;
+    function Patched(opts){
+      var c = new OC(opts);
+      window.__np_ctx = c;
+      try{
+        var cg = c.createGain.bind(c);
+        c.createGain = function(){ var g = cg.apply(null, arguments); window.__np_gain = g; return g; };
+      }catch(e){}
+      try{ c.addEventListener('statechange', function(){ NP_DIAG('ctx.state → ' + c.state); }); }catch(e){}
+      return c;
+    }
+    Patched.prototype = OC.prototype;
+    try{ window.AudioContext = Patched; }catch(e){}
+    try{ window.webkitAudioContext = Patched; }catch(e){}
+  }
+
+  var diagLogs = [];
+  function NP_DIAG(s){
+    diagLogs.push(s);
+    if (diagLogs.length > 8) diagLogs.shift();
+  }
+
+  /* ④ 解挂 + gain 踢一脚（保留原函数名，其它地方照旧调用） */
+  function resumeAudio(force){
+    if (!player) return;
+    unlockIosAudio();
+    var n = 0;
+    (function kick(){
+      n++;
+      try{ player.audioResume(); }catch(e){}
+      try{ player.setVolume(soundOn ? 1 : 0); player.volumeTouched = true; }catch(e){}
+      if (n < 3) setTimeout(kick, 200);   /* interrupted 状态下第一次 resume 常常无效 */
+    })();
+    if (force === true) NP_DIAG('resume(force)');
+  }
+
+  /* ⑤ 手势/前后台钩子 */
+  var RESUME_EVENTS = ['pointerdown','touchstart','touchend','keydown','click'];
+  function initAudioResumeHooks(){
+    RESUME_EVENTS.forEach(function(t){
+      document.addEventListener(t, resumeAudio, { capture: true, passive: true });
+    });
+    document.addEventListener('visibilitychange', function(){
+      if (!document.hidden){ NP_DIAG('visible → resume'); resumeAudio(); }
+    });
+    window.addEventListener('pageshow', function(){ resumeAudio(); });
+    window.addEventListener('focus', function(){ resumeAudio(); });
+  }
+  function teardownAudioResumeHooks(){
+    RESUME_EVENTS.forEach(function(t){
+      document.removeEventListener(t, resumeAudio, { capture: true });
+    });
+  }
+
+  /* ⑥ 诊断面板：网址后面加 ?diag=1 才出现，手机上看一眼就知道卡在哪一环 */
+  function initDiag(){
+    if (!/[?&]diag=1/.test(location.search)) return;
+    var box = document.createElement('div');
+    box.style.cssText = 'position:fixed;left:6px;bottom:6px;right:6px;z-index:99999;'
+      + 'font:11px/1.45 ui-monospace,Menlo,monospace;color:#25e889;background:rgba(0,0,0,.8);'
+      + 'padding:6px 8px;border-radius:8px;white-space:pre-wrap;pointer-events:none';
+    document.body.appendChild(box);
+    var lastCt = 0, stuck = 0;
+    setInterval(function(){
+      var c = window.__np_ctx, g = window.__np_gain;
+      var ct = c ? c.currentTime : 0;
+      if (Math.abs(ct - lastCt) < 1e-4) stuck++; else stuck = 0;
+      lastCt = ct;
+      box.textContent =
+        'engine  : ' + (window.workletAudioEngine ? 'worklet'
+                       : window.activeAudioEngine ? 'active' : 'script(默认)') + '\n'
+        + 'ctx     : ' + (c ? c.state + ' @' + c.sampleRate + 'Hz' : '未创建') + '\n'
+        + 'ctxTime : ' + ct.toFixed(3) + (stuck > 4 ? '  ← 时钟不动，音频线程没跑' : '') + '\n'
+        + 'gain    : ' + (g ? g.gain.value : 'n/a') + '\n'
+        + 'audio包 : ' + (window.__ai || 0) + '\n'
+        + '视频帧  : ' + (window.__fc || 0) + '\n'
+        + '平台    : ' + (/iPhone|iPad|iPod/i.test(navigator.userAgent) ? 'iOS' : '其他') + '\n'
+        + (diagLogs.length ? diagLogs.join('\n') : '');
+    }, 500);
   }
 
   function inWindow(){
@@ -284,7 +422,7 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
       alive();
       setStatus('已连上直播流，正在解码…', true);
       setTimeout(function(){ if (player && ready) hideOverlay(); }, 1200);
-      resumeAudio();   /* 引擎在 start 里才建 AudioContext，建完必须立刻解挂 */
+      resumeAudio(true);   /* 引擎在 start 里才建 AudioContext，建完必须立刻解挂 */
     });
     player.on('error', function(e){
       var msg = (e && e.msg) ? e.msg : JSON.stringify(e);
@@ -514,6 +652,8 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
     if (cancelled) return;
     ready = true;
     try{
+      patchAudioContext();      /* 必须早于引擎建 AudioContext，否则抓不到它 */
+      applyAudioEngine();       /* 必须在 new NodePlayer() 之前定引擎 */
       player = new NodePlayer();
       /* 引擎默认就是 canvas + WebAudio 解码（isMSE 恒 false，从没调过 useMSE()）。
          MSE 分支会把 canvas 换成 <video>、音频另走 <video>，更容易没声，这里就维持默认。 */
@@ -523,16 +663,15 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
       player.setScaleMode(1);
       player.setBufferTime(1000);
       player.setTimeout(5);   /* 缓冲空转 5 秒即判定卡住 */
-      player.setVolume(1);
+      try{ player.setVolume(1); }catch(e){}   /* gainNode 可能还没建，包住别断掉初始化 */
       lastAliveAt = Date.now();
       bind();
       buildSoundBtn();
+      initDiag();
       /* wasm 里 AudioContext 只在 start 之后才建，创建它时早就不在手势进程内，
          浏览器会把状态钉死在 suspended —— 不补这一步就是"有画面没声音"。
          任何一次点击/触摸/按键都补一次解挂。 */
-      ['pointerdown','touchstart','keydown','click'].forEach(function(t){
-        document.addEventListener(t, resumeAudio, { capture: true, passive: true });
-      });
+      initAudioResumeHooks();   /* 手势 + visibilitychange/pageshow/focus 全挂上 */
       startKeepalive();
       if (inWindow()){
         setStatus('已就绪，正在连接 <b>' + LINES[curLine].name + '</b>…', true);
@@ -560,9 +699,7 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
       if (keepAliveTimer) { clearInterval(keepAliveTimer); keepAliveTimer = null; }
       if (standbyTimer) { clearInterval(standbyTimer); standbyTimer = null; }
       if (frameWatchdog) { clearInterval(frameWatchdog); frameWatchdog = null; }
-      ['pointerdown','touchstart','keydown','click'].forEach(function(t){
-        document.removeEventListener(t, resumeAudio, { capture: true });
-      });
+      teardownAudioResumeHooks();
       try{ if (player) { player.stop(); player.clearView(); } }catch(e){}
       player = null;
     },
