@@ -224,6 +224,11 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
 
   /* 声音开关：默认自动开启，无需点击；按钮仅作可选静音切换 */
   var soundOn = true;
+  var gestureAt = 0;
+  ['touchstart','touchmove','touchend','pointerdown','click','keydown'].forEach(function(t){
+    window.addEventListener(t, function(){ gestureAt = Date.now(); }, { capture: true, passive: true });
+  });
+  function isInGesture(){ return (Date.now() - gestureAt) < 1200; }
   function buildSoundBtn(){
     var box = $('ml_dock'); if (!box || $('ml_snd')) return;
     var b = document.createElement('button');
@@ -470,11 +475,18 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
       setStatus("已鎖定可用源<br><span style=\"color:#8892a8\">" + winner.replace("https://","") + "</span>", true);
       try{ player.stop(); player.clearView(); player.setView("ml_v"); }catch(e){}
       resumeAudio();   /* 点击线路按钮时仍在手势进程内，这里解挂最有效 */
-      startTimer = setTimeout(function(){
-        startTimer = null;
-        try{ player.start(winner); toast("已連上 " + winner.replace("https://","").split("/")[0]); startStandby(winner); startFrameWatchdog(); }
+      if (isInGesture()){
+        /* iOS：就在这一格里起播，AudioContext 才拿得到发声许可 */
+        if (startTimer) { clearTimeout(startTimer); startTimer = null; }
+        try{ player.start(winner); resumeAudio(); toast("已連上 " + winner.replace("https://","").split("/")[0]); startStandby(winner); startFrameWatchdog(); }
         catch(e){ setStatus("START 異常：" + e.message, false); }
-      }, 60);
+      } else {
+        startTimer = setTimeout(function(){
+          startTimer = null;
+          try{ player.start(winner); toast("已連上 " + winner.replace("https://","").split("/")[0]); startStandby(winner); startFrameWatchdog(); }
+          catch(e){ setStatus("START 異常：" + e.message, false); }
+        }, 60);
+      }
     });
   }
 
@@ -561,7 +573,18 @@ const NP_LOGLEVEL={NONE:0,ERROR:1,INFO:2,DEBUG:3};typeof Module.logLevel=="undef
       try{ if (player) { player.stop(); player.clearView(); } }catch(e){}
       player = null;
       if (!ensurePlayer()) return;
-      if (url) { playSpecific(url); }
+      if (url) {
+        /* 关键：player.start() 必须【同步】跑在手指这一格里。
+           wasm 是在 start() 里才 new AudioContext 的，之前那 60ms 的 setTimeout
+           会把 AudioContext 的出生时刻挪出手势 —— iOS 就判它静音。 */
+        if (startTimer) { clearTimeout(startTimer); startTimer = null; }
+        try{ player.stop(); player.clearView(); player.setView('ml_v'); }catch(e){}
+        try{
+          player.start(url);
+          resumeAudio();     /* 此刻 context 已存在，这一句才真正生效 */
+          startStandby(url); startFrameWatchdog();
+        }catch(e){ setStatus('START 異常：' + e.message, false); }
+      }
       else if (inWindow()) { play(curLine, 0); }
     }
     events.forEach(function(t){
